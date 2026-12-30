@@ -17,6 +17,7 @@ import {
 import { AppState, BlockId, TabId, TopicStatus } from '../types';
 import { ALL_FLASHCARDS, ALL_QUESTIONS, ALL_TOPICS } from '../data';
 import { getTestsForTopic, getTopicTestProgress } from '../utils/topicTests';
+import { loadAllPdfUrlsFromIndexedDB, savePdfBlobsToIndexedDB } from '../utils/pdfStore';
 
 interface SyllabusViewProps {
   state: AppState;
@@ -61,13 +62,15 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
   const [pdfJumpVersion, setPdfJumpVersion] = useState(0);
   const [serverPdfsAvailable, setServerPdfsAvailable] = useState<boolean>(true);
   const [localPdfMap, setLocalPdfMap] = useState<Record<string, string>>({});
+  const [pdfImportStatus, setPdfImportStatus] = useState<string | null>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const filesInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (initialTopicId) setSelectedId(initialTopicId);
   }, [initialTopicId]);
 
-  // Detect whether local servir.mjs PDF streaming is available (localhost) vs static web (GitHub Pages)
+  // Detect whether local servir.mjs PDF streaming is available AND load any PDFs saved permanently in IndexedDB
   useEffect(() => {
     let cancelled = false;
     fetch('/pdfs/B1-T01.pdf', { method: 'HEAD' })
@@ -80,14 +83,23 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
       .catch(() => {
         if (!cancelled) setServerPdfsAvailable(false);
       });
+
+    loadAllPdfUrlsFromIndexedDB().then((savedMap) => {
+      if (!cancelled && Object.keys(savedMap).length > 0) {
+        setLocalPdfMap((prev) => ({ ...savedMap, ...prev }));
+      }
+    });
+
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const handleLoadLocalPdfs = (files: FileList | null) => {
+  const handleLoadLocalPdfs = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
-    const nextMap: Record<string, string> = { ...localPdfMap };
+    const nextUrls: Record<string, string> = { ...localPdfMap };
+    const blobsToPersist: Record<string, Blob> = {};
+
     Array.from(files).forEach((file) => {
       if (!file.name.toLowerCase().endsWith('.pdf')) return;
       const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
@@ -96,12 +108,14 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
       // Direct match like B1-T01.pdf or B2-T12.pdf
       const direct = /(B[12]-T\d{2})/i.exec(file.name);
       if (direct) {
-        nextMap[direct[1].toUpperCase()] = URL.createObjectURL(file);
+        const key = direct[1].toUpperCase();
+        nextUrls[key] = URL.createObjectURL(file);
+        blobsToPersist[key] = file;
         return;
       }
 
-      // Persevera folder structure match: "01 - Bloque I.../01 - La Constitución..."
-      const numMatch = /^(\d{2})\s*-/.exec(file.name);
+      // Persevera folder structure or filename match
+      const numMatch = /^(\d{2})\s*[-_]/.exec(file.name);
       if (!numMatch) return;
       const topicNum = numMatch[1];
       let block: 'B1' | 'B2' | null = null;
@@ -109,13 +123,34 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
         block = 'B1';
       } else if (/02\s*-\s*Bloque\s*II\b/i.test(norm) || /Bloque\s*II\b/i.test(norm)) {
         block = 'B2';
+      } else {
+        // Fallback: match by topic title keywords if user picked individual files without parent folder
+        const lowerName = file.name.toLowerCase();
+        const b1Hit = /constituci|tribunal|cortes|judicial|gobierno|transparencia|administraci.*general|territorial|uni.*europea|procedimiento|protecci.*datos|personal.*func|derechos.*deberes|presupuesto|igualdad|discapacidad/.test(lowerName);
+        const b2Hit = /atenci.*p.*blico|informaci.*adm|documento.*registro|electr.*nica|inform.*tica|windows|explorador|word|excel|access|outlook|correo|internet/.test(lowerName);
+        if (b1Hit) block = 'B1';
+        else if (b2Hit) block = 'B2';
       }
       if (block) {
-        nextMap[`${block}-T${topicNum}`] = URL.createObjectURL(file);
+        const key = `${block}-T${topicNum}`;
+        nextUrls[key] = URL.createObjectURL(file);
+        blobsToPersist[key] = file;
       }
     });
-    setLocalPdfMap(nextMap);
+
+    const count = Object.keys(blobsToPersist).length;
+    setLocalPdfMap(nextUrls);
     setPdfJumpVersion((v) => v + 1);
+    if (count > 0) {
+      try {
+        await savePdfBlobsToIndexedDB(blobsToPersist);
+        setPdfImportStatus(`¡${count} PDFs guardados permanentemente en este navegador! Ya se abrirán solos siempre.`);
+      } catch {
+        setPdfImportStatus(`${count} PDFs cargados en esta sesión.`);
+      }
+    } else {
+      setPdfImportStatus('No se reconocieron nombres de tema (ej. "01 - La Constitución..." o "B1-T01.pdf").');
+    }
   };
 
   const filteredTopics = useMemo(() => {
@@ -482,6 +517,14 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
                   onChange={(e) => handleLoadLocalPdfs(e.target.files)}
                   className="hidden"
                 />
+                <input
+                  ref={filesInputRef}
+                  type="file"
+                  accept="application/pdf"
+                  multiple
+                  onChange={(e) => handleLoadLocalPdfs(e.target.files)}
+                  className="hidden"
+                />
                 {hasPdfSource ? (
                   <iframe
                     key={`${activeTopic.id}-${pdfJumpVersion}-${localBlobUrl ? 'blob' : 'srv'}`}
@@ -495,12 +538,12 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
                       <FolderOpen className="h-6 w-6" />
                     </div>
                     <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                      Modo Web (GitHub Pages) · Carga tus PDFs locales si quieres leerlos aquí
+                      Carga tus 28 PDFs 1 sola vez y se quedarán guardados para siempre en tu navegador
                     </h3>
                     <p className="max-w-lg text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                      Por derechos de autor los PDFs de la academia no se suben a internet, pero puedes
-                      seleccionar tu carpeta local <strong>temario</strong> en 1 clic (nunca se sube a ningún servidor)
-                      o consultar directamente la pestaña de <strong>Resumen, plazos, trampas y apuntes</strong>.
+                      Por derechos de autor los PDFs de la academia no se suben a un repositorio público, pero al
+                      seleccionar tu carpeta <strong>temario</strong> aquí, tu navegador los guarda en privado (IndexedDB)
+                      y a partir de ese momento <strong>se abren solos igual que en local</strong> cada vez que entres.
                     </p>
                     <div className="mt-2 flex flex-wrap justify-center gap-2">
                       <button
@@ -509,7 +552,15 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
                         className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700"
                       >
                         <FolderOpen className="h-4 w-4" />
-                        Seleccionar carpeta «temario» (28 PDFs)
+                        Seleccionar carpeta «temario» (PC)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => filesInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200"
+                      >
+                        <FileText className="h-4 w-4" />
+                        Elegir archivos PDF (móvil/tablet)
                       </button>
                       <button
                         type="button"
@@ -517,12 +568,17 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
                         className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-bold text-slate-700 hover:bg-stone-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
                       >
                         <BookOpen className="h-4 w-4 text-emerald-600" />
-                        Ver Resumen, plazos y trampas 2026
+                        Ver Resumen y trampas 2026
                       </button>
                     </div>
-                    {loadedLocalCount > 0 && (
+                    {pdfImportStatus && (
+                      <span className="rounded-lg bg-emerald-100 px-3 py-1.5 text-[11px] font-semibold text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200">
+                        {pdfImportStatus}
+                      </span>
+                    )}
+                    {loadedLocalCount > 0 && !pdfImportStatus && (
                       <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                        {loadedLocalCount} PDFs cargados localmente (este tema concreto no coincidió en la carpeta elegida).
+                        {loadedLocalCount} PDFs guardados en tu navegador.
                       </span>
                     )}
                   </div>
