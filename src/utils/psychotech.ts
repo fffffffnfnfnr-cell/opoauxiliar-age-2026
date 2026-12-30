@@ -618,16 +618,17 @@ function genOrdenacionArchivo(): PsychotechQuestion {
 }
 
 function genEcuaciones(): PsychotechQuestion {
-  const mode = randInt(0, 1);
+  const mode = randInt(0, 3);
+
   if (mode === 0) {
-    // a(bx - c) = dx + e  with clean integer solution x
-    const x = randInt(2, 9);
-    const a = randInt(2, 6);
-    const b = randInt(2, 5);
-    const c = randInt(1, 7);
-    const d = randInt(1, a * b - 2);
-    const e = a * (b * x - c) - d * x;
-    const rhs = e === 0 ? `${d}x` : e > 0 ? `${d}x + ${e}` : `${d}x − ${Math.abs(e)}`;
+    // Nivel básico: ax + b = c  o  ax − b = c
+    const x = randInt(2, 12);
+    const a = randInt(2, 7);
+    const b = randInt(3, 18);
+    const isPlus = Math.random() > 0.5;
+    const c = isPlus ? a * x + b : a * x - b;
+    const eqText = isPlus ? `${a}x + ${b} = ${c}` : `${a}x − ${b} = ${c}`;
+    const afterMove = isPlus ? c - b : c + b;
     const { options, correctIndex } = shuffleWithCorrect(String(x), [
       String(x + 1),
       String(Math.max(1, x - 1)),
@@ -636,32 +637,126 @@ function genEcuaciones(): PsychotechQuestion {
     return {
       id: nextId('ps-eq'),
       category: 'ecuaciones',
-      question: `Halla el valor de x en la siguiente ecuación:\n${a}(${b}x − ${c}) = ${rhs}`,
+      question: `Halla el valor de x en la siguiente ecuación de 1.er grado:\n${eqText}`,
       options,
       correctIndex,
-      explanation: `Desarrollamos el paréntesis: ${a * b}x − ${a * c} = ${rhs}. Agrupando términos: ${a * b - d}x = ${a * c + e} → x = ${(a * c + e)} / ${a * b - d} = ${x}.`,
+      explanation:
+        `Paso 1 (Dejar el término con x solo): el ${b} pasa al otro lado ${isPlus ? 'restando' : 'sumando'} → ${a}x = ${c} ${isPlus ? '−' : '+'} ${b} → ${a}x = ${afterMove}.\n` +
+        `Paso 2 (Despejar x): el ${a} que multiplica pasa dividiendo → x = ${afterMove} / ${a} = ${x}.\n` +
+        `Comprobación: ${a}×${x} ${isPlus ? '+' : '−'} ${b} = ${c} ✓`,
     };
-  } else {
-    // k - ax = b(x - c) with clean integer solution x
-    const x = randInt(2, 8);
-    const a = randInt(3, 9);
-    const b = randInt(2, 5);
-    const c = randInt(1, 6);
-    const k = b * (x - c) + a * x;
+  }
+
+  if (mode === 1) {
+    // x en ambos lados: ax − b = cx + d
+    const x = randInt(2, 10);
+    const c = randInt(2, 5);
+    const diff = randInt(2, 5);
+    const a = c + diff;
+    const b = randInt(2, 12);
+    const d = a * x - b - c * x;
+    const rhs = d === 0 ? `${c}x` : d > 0 ? `${c}x + ${d}` : `${c}x − ${Math.abs(d)}`;
+    const numTotal = d + b;
     const { options, correctIndex } = shuffleWithCorrect(String(x), [
-      String(x - 1),
       String(x + 1),
+      String(Math.max(1, x - 1)),
       String(x + 3),
     ]);
     return {
       id: nextId('ps-eq'),
       category: 'ecuaciones',
-      question: `Halla el valor de x en la siguiente ecuación:\n${k} − ${a}x = ${b}(x − ${c})`,
+      question: `Halla el valor de x en la siguiente ecuación de 1.er grado:\n${a}x − ${b} = ${rhs}`,
       options,
       correctIndex,
-      explanation: `${k} − ${a}x = ${b}x − ${b * c} → ${k + b * c} = ${a + b}x → x = ${k + b * c} / ${a + b} = ${x}.`,
+      explanation:
+        `Paso 1 (Agrupar las x a la izquierda y los números a la derecha): ${c}x pasa restando y −${b} pasa sumando → ${a}x − ${c}x = ${d} + ${b}.\n` +
+        `Paso 2 (Operar en cada lado): ${diff}x = ${numTotal}.\n` +
+        `Paso 3 (Despejar x): x = ${numTotal} / ${diff} = ${x}.\n` +
+        `Comprobación: ${a}×${x} − ${b} = ${a * x - b} y en el otro lado ${c}×${x} ${d >= 0 ? '+' : '−'} ${Math.abs(d)} = ${c * x + d} ✓`,
     };
   }
+
+  if (mode === 2) {
+    // Con paréntesis: a(bx − c) = dx + e
+    const x = randInt(2, 9);
+    const a = randInt(2, 5);
+    const b = randInt(2, 4);
+    const c = randInt(1, 6);
+    const d = randInt(1, a * b - 2);
+    const e = a * (b * x - c) - d * x;
+    const rhs = e === 0 ? `${d}x` : e > 0 ? `${d}x + ${e}` : `${d}x − ${Math.abs(e)}`;
+    const ab = a * b;
+    const ac = a * c;
+    const coefX = ab - d;
+    const numRight = ac + e;
+    const { options, correctIndex } = shuffleWithCorrect(String(x), [
+      String(x + 1),
+      String(Math.max(1, x - 1)),
+      String(x + 2),
+    ]);
+    return {
+      id: nextId('ps-eq'),
+      category: 'ecuaciones',
+      question: `Halla el valor de x en la siguiente ecuación de 1.er grado:\n${a}(${b}x − ${c}) = ${rhs}`,
+      options,
+      correctIndex,
+      explanation:
+        `Paso 1 (Quitar el paréntesis multiplicando ${a} por cada término de dentro): ${a}×${b}x − ${a}×${c} = ${rhs} → ${ab}x − ${ac} = ${rhs}.\n` +
+        `Paso 2 (Agrupar x a un lado y números al otro): ${ab}x − ${d}x = ${e} + ${ac} → ${coefX}x = ${numRight}.\n` +
+        `Paso 3 (Despejar x): x = ${numRight} / ${coefX} = ${x}.\n` +
+        `Comprobación: ${a}(${b}×${x} − ${c}) = ${a * (b * x - c)} ✓`,
+    };
+  }
+
+  // Con denominador sencillo: (x + a) / b = c  o  k − ax = b(x − c)
+  if (Math.random() > 0.5) {
+    const b = randInt(2, 6);
+    const c = randInt(3, 9);
+    const a = randInt(2, 10);
+    const x = b * c - a;
+    if (x >= 2) {
+      const { options, correctIndex } = shuffleWithCorrect(String(x), [
+        String(x + b),
+        String(Math.max(1, x - 2)),
+        String(b * c + a),
+      ]);
+      return {
+        id: nextId('ps-eq'),
+        category: 'ecuaciones',
+        question: `Halla el valor de x en la siguiente ecuación con fracción:\n(x + ${a}) / ${b} = ${c}`,
+        options,
+        correctIndex,
+        explanation:
+          `Paso 1 (Quitar el denominador): el ${b} que está dividiendo pasa al otro lado multiplicando → x + ${a} = ${c} × ${b} → x + ${a} = ${b * c}.\n` +
+          `Paso 2 (Despejar x): el +${a} pasa restando → x = ${b * c} − ${a} = ${x}.\n` +
+          `Comprobación: (${x} + ${a}) / ${b} = ${x + a} / ${b} = ${c} ✓`,
+      };
+    }
+  }
+
+  // k - ax = b(x - c) with clean integer solution x
+  const x = randInt(2, 8);
+  const a = randInt(3, 9);
+  const b = randInt(2, 5);
+  const c = randInt(1, 6);
+  const k = b * (x - c) + a * x;
+  const { options, correctIndex } = shuffleWithCorrect(String(x), [
+    String(x - 1),
+    String(x + 1),
+    String(x + 3),
+  ]);
+  return {
+    id: nextId('ps-eq'),
+    category: 'ecuaciones',
+    question: `Halla el valor de x en la siguiente ecuación de 1.er grado:\n${k} − ${a}x = ${b}(x − ${c})`,
+    options,
+    correctIndex,
+    explanation:
+      `Paso 1 (Quitar paréntesis): ${k} − ${a}x = ${b}x − ${b * c}.\n` +
+      `Paso 2 (Llevar las x a la derecha para que queden positivas y los números a la izquierda): ${k} + ${b * c} = ${b}x + ${a}x → ${k + b * c} = ${a + b}x.\n` +
+      `Paso 3 (Despejar x): x = ${k + b * c} / ${a + b} = ${x}.\n` +
+      `Comprobación: ${k} − ${a}×${x} = ${k - a * x} y ${b}(${x} − ${c}) = ${b * (x - c)} ✓`,
+  };
 }
 
 function genTablasDatos(): PsychotechQuestion {
