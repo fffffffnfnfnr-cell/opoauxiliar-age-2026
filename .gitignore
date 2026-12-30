@@ -1,0 +1,8 @@
+node_modules/
+dist/
+progreso*.json
+*.backup.json
+*.qa_bak
+*.pdf
+.DS_Store
+Thumbs.db
