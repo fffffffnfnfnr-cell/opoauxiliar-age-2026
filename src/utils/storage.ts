@@ -177,8 +177,172 @@ export function computeActivityScore(state: AppState): number {
   );
 }
 
+const STATUS_RANK: Record<string, number> = {
+  pendiente: 0,
+  en_curso: 1,
+  repasando: 2,
+  dominado: 3,
+};
+
+/**
+ * Smart non-destructive merge across devices (PC + mobile + GitHub Pages + Firebase).
+ * Guarantees an empty/fresh browser can NEVER overwrite real study progress,
+ * while honoring explicit user resets (explicitResetAt).
+ */
+export function reconcileStates(candidates: AppState[], topics: Topic[]): AppState {
+  if (candidates.length === 0) return createDefaultState(topics);
+  if (candidates.length === 1) return mergeWithDefaults(candidates[0], topics);
+
+  // Check if a user deliberately clicked "Reiniciar" more recently than any other state
+  const maxReset = Math.max(...candidates.map((c) => c.explicitResetAt ?? 0));
+  if (maxReset > 0) {
+    const resetState = candidates.find((c) => (c.explicitResetAt ?? 0) === maxReset);
+    const anyNewerActivity = candidates.some(
+      (c) => (c.lastUpdated ?? 0) > maxReset && computeActivityScore(c) > 0
+    );
+    if (resetState && !anyNewerActivity) {
+      return mergeWithDefaults(resetState, topics);
+    }
+  }
+
+  // Filter out empty states if at least one candidate has real progress
+  const nonEmpty = candidates.filter((c) => computeActivityScore(c) > 0);
+  const pool = nonEmpty.length > 0 ? nonEmpty : candidates;
+
+  // Sort oldest -> newest so base settings (darkMode, planConfig) come from the newest active state
+  const sorted = [...pool].sort((a, b) => (a.lastUpdated ?? 0) - (b.lastUpdated ?? 0));
+  const newest = mergeWithDefaults(sorted[sorted.length - 1], topics);
+
+  const studyMinutesByDate: Record<string, number> = {};
+  const topicStatus: AppState['topicStatus'] = {};
+  const topicNotes: Record<string, string> = {};
+  const topicLastPage: Record<string, number> = {};
+  const topicTestResults: AppState['topicTestResults'] = {};
+  const questionStats: AppState['questionStats'] = {};
+  const flashcardSM2: AppState['flashcardSM2'] = {};
+  const psychotechStats = getEmptyPsychotechStats();
+  const simMap = new Map<string, AppState['simulacroHistory'][number]>();
+  const completedTaskIds = new Set<string>();
+
+  for (const raw of sorted) {
+    const s = mergeWithDefaults(raw, topics);
+
+    // 1. Study minutes: keep highest recorded minutes for each date
+    Object.entries(s.studyMinutesByDate).forEach(([date, mins]) => {
+      studyMinutesByDate[date] = Math.max(studyMinutesByDate[date] ?? 0, mins || 0);
+    });
+
+    // 2. Topic status: prefer highest mastery level (or newest)
+    Object.entries(s.topicStatus).forEach(([tid, st]) => {
+      const cur = topicStatus[tid];
+      if (!cur || (STATUS_RANK[st] ?? 0) >= (STATUS_RANK[cur] ?? 0)) {
+        topicStatus[tid] = st;
+      }
+    });
+
+    // 3. Topic notes: keep newest non-empty note
+    Object.entries(s.topicNotes).forEach(([tid, note]) => {
+      if (note && note.trim().length > 0) {
+        topicNotes[tid] = note;
+      }
+    });
+
+    // 4. PDF reading bookmark: keep furthest read page
+    Object.entries(s.topicLastPage).forEach(([tid, page]) => {
+      topicLastPage[tid] = Math.max(topicLastPage[tid] ?? 1, page || 1);
+    });
+
+    // 5. Topic test results: keep bestScore, max attempts, newest lastScore/lastDate
+    Object.entries(s.topicTestResults).forEach(([testId, res]) => {
+      const cur = topicTestResults[testId];
+      if (!cur) {
+        topicTestResults[testId] = { ...res };
+      } else {
+        const useResAsLast = (res.lastDate || '') >= (cur.lastDate || '');
+        topicTestResults[testId] = {
+          bestScore: Math.max(cur.bestScore, res.bestScore),
+          attempts: Math.max(cur.attempts, res.attempts),
+          lastScore: useResAsLast ? res.lastScore : cur.lastScore,
+          lastDate: useResAsLast ? res.lastDate : cur.lastDate,
+        };
+      }
+    });
+
+    // 6. Question stats: keep entry with higher seen (or newer lastAnswered if tied)
+    Object.entries(s.questionStats).forEach(([qid, qs]) => {
+      const cur = questionStats[qid];
+      if (
+        !cur ||
+        qs.seen > cur.seen ||
+        (qs.seen === cur.seen && (qs.lastAnswered || '') >= (cur.lastAnswered || ''))
+      ) {
+        questionStats[qid] = { ...qs };
+      }
+    });
+
+    // 7. Flashcards SM-2: keep higher repetitions or newer lastReviewed
+    Object.entries(s.flashcardSM2).forEach(([cid, sm]) => {
+      const cur = flashcardSM2[cid];
+      if (
+        !cur ||
+        sm.repetitions > cur.repetitions ||
+        (sm.repetitions === cur.repetitions && (sm.lastReviewed || '') >= (cur.lastReviewed || ''))
+      ) {
+        flashcardSM2[cid] = { ...sm };
+      }
+    });
+
+    // 8. Simulacros: union by id
+    (s.simulacroHistory ?? []).forEach((sim) => {
+      simMap.set(sim.id, sim);
+    });
+
+    // 9. Psychotech stats: keep higher attempted per category
+    (Object.keys(psychotechStats) as PsychotechCategory[]).forEach((cat) => {
+      const cur = psychotechStats[cat];
+      const next = s.psychotechStats[cat];
+      if (next && next.attempted >= cur.attempted) {
+        psychotechStats[cat] = { ...next };
+      }
+    });
+
+    // 10. Completed plan tasks union
+    (s.planTasks ?? []).forEach((t) => {
+      if (t.completed) completedTaskIds.add(t.id);
+    });
+  }
+
+  const simulacroHistory = Array.from(simMap.values()).sort((a, b) =>
+    (b.date || '').localeCompare(a.date || '')
+  );
+
+  const planTasks = newest.planTasks.map((t) =>
+    completedTaskIds.has(t.id) ? { ...t, completed: true } : t
+  );
+
+  const maxUpdated = Math.max(...sorted.map((c) => c.lastUpdated ?? 0));
+
+  return {
+    ...newest,
+    lastUpdated: maxUpdated,
+    studyMinutesByDate,
+    topicStatus,
+    topicNotes,
+    topicLastPage,
+    topicTestResults,
+    questionStats,
+    flashcardSM2,
+    simulacroHistory,
+    psychotechStats,
+    planTasks,
+  };
+}
+
 export function pickNewestState(candidates: AppState[]): AppState {
-  return candidates.reduce((best, cur) => {
+  // Backwards-compatible helper: never let a 0-activity state beat real progress
+  const nonEmpty = candidates.filter((c) => computeActivityScore(c) > 0);
+  const pool = nonEmpty.length > 0 ? nonEmpty : candidates;
+  return pool.reduce((best, cur) => {
     const bTs = best.lastUpdated ?? 0;
     const cTs = cur.lastUpdated ?? 0;
     if (cTs > bTs) return cur;
@@ -252,6 +416,10 @@ export async function saveProgressToCloud(
   profileId: ProfileId = 'hugo'
 ): Promise<boolean> {
   try {
+    // Safety guard: never push a completely empty state unless user explicitly pressed Reset
+    if (computeActivityScore(state) === 0 && !state.explicitResetAt) {
+      return true;
+    }
     const res = await fetch(`${CLOUD_DB_BASE}/${profileId}.json`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -306,7 +474,7 @@ export async function loadAllProfilesStates(
     }
 
     if (candidates.length === 0) return local;
-    return pickNewestState(candidates);
+    return reconcileStates(candidates, topics);
   };
 
   return {
@@ -325,13 +493,15 @@ export function flushProgressBeacon(state: AppState, profileId: ProfileId = 'hug
       const blob = new Blob([JSON.stringify(state)], { type: 'application/json' });
       navigator.sendBeacon(`/api/progress?profile=${encodeURIComponent(profileId)}`, blob);
     }
-    // Also flush to Firebase Realtime Database using keepalive fetch
-    fetch(`${CLOUD_DB_BASE}/${profileId}.json`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(state),
-      keepalive: true,
-    }).catch(() => {});
+    // Also flush to Firebase Realtime Database using keepalive fetch (only if non-empty or explicit reset)
+    if (computeActivityScore(state) > 0 || state.explicitResetAt) {
+      fetch(`${CLOUD_DB_BASE}/${profileId}.json`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(state),
+        keepalive: true,
+      }).catch(() => {});
+    }
   } catch {
     // Ignore unload errors
   }

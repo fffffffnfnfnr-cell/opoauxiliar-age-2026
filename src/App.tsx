@@ -28,6 +28,7 @@ import {
 } from './types';
 import { ALL_TOPICS } from './data';
 import {
+  computeActivityScore,
   createDefaultState,
   flushProgressBeacon,
   getSavedActiveProfile,
@@ -36,9 +37,9 @@ import {
   loadProgressFromDisk,
   loadState,
   mergeWithDefaults,
-  pickNewestState,
   PROFILE_LIST,
   PROFILES,
+  reconcileStates,
   saveProgressEverywhere,
   saveState,
   setSavedActiveProfile,
@@ -120,38 +121,40 @@ export function App() {
       if (cloudRes?.exists && cloudRes.state) candidates.push(cloudRes.state);
 
       if (candidates.length === 0) {
-        // Brand-new profile everywhere: keep clean default without pushing empty state until first real action
         diskHydratedRef.current = true;
         setSyncStatus(cloudRes !== null ? 'cloud' : diskRes !== null ? 'disk' : 'local-only');
         setLastSavedClock(formatClockNow());
         return;
       }
 
-      const winner = pickNewestState(candidates);
-      const localChanged = winner !== localState;
+      const merged = reconcileStates(candidates, ALL_TOPICS);
+      const mergedScore = computeActivityScore(merged);
+      const cloudScore = cloudRes?.state ? computeActivityScore(cloudRes.state) : -1;
+      const diskScore = diskRes?.state ? computeActivityScore(diskRes.state) : -1;
 
-      if (localChanged) {
-        skipNextSaveRef.current = true;
-        stateRef.current = winner;
-        saveState(winner, activeProfile);
-        setState(winner);
-      } else {
-        stateRef.current = winner;
-        saveState(winner, activeProfile);
-      }
+      skipNextSaveRef.current = true;
+      stateRef.current = merged;
+      saveState(merged, activeProfile);
+      setState(merged);
 
-      // Ensure disk & cloud both have the winner if either was missing or older
+      // Push merged progress up to Cloud / Disk if either was missing or had less progress
       const needCloudPush =
         cloudRes !== null &&
-        (!cloudRes.exists || (cloudRes.state?.lastUpdated ?? 0) < (winner.lastUpdated ?? 0));
+        (mergedScore > 0 || Boolean(merged.explicitResetAt)) &&
+        (!cloudRes.exists ||
+          cloudScore < mergedScore ||
+          (cloudRes.state?.lastUpdated ?? 0) < (merged.lastUpdated ?? 0));
       const needDiskPush =
         diskRes !== null &&
-        (!diskRes.exists || (diskRes.state?.lastUpdated ?? 0) < (winner.lastUpdated ?? 0));
+        (mergedScore > 0 || Boolean(merged.explicitResetAt)) &&
+        (!diskRes.exists ||
+          diskScore < mergedScore ||
+          (diskRes.state?.lastUpdated ?? 0) < (merged.lastUpdated ?? 0));
 
       let cloudOk = cloudRes !== null;
       let diskOk = diskRes !== null;
       if (needCloudPush || needDiskPush) {
-        const stamped: AppState = { ...winner, lastUpdated: winner.lastUpdated || Date.now() };
+        const stamped: AppState = { ...merged, lastUpdated: Math.max(merged.lastUpdated ?? 0, Date.now()) };
         stateRef.current = stamped;
         saveState(stamped, activeProfile);
         const res = await saveProgressEverywhere(stamped, activeProfile);
@@ -170,6 +173,34 @@ export function App() {
       cancelled = true;
     };
   }, [activeProfile]);
+
+  // Periodic background cloud sync (every 20s) so PC + mobile stay in sync automatically
+  useEffect(() => {
+    const interval = window.setInterval(async () => {
+      if (!diskHydratedRef.current) return;
+      const prof = activeProfileRef.current;
+      const cloudRes = await loadProgressFromCloud(ALL_TOPICS, prof);
+      if (!cloudRes?.exists || !cloudRes.state) return;
+      const cur = stateRef.current;
+      const cloudTs = cloudRes.state.lastUpdated ?? 0;
+      const curTs = cur.lastUpdated ?? 0;
+      if (
+        cloudTs > curTs ||
+        computeActivityScore(cloudRes.state) > computeActivityScore(cur)
+      ) {
+        const merged = reconcileStates([cur, cloudRes.state], ALL_TOPICS);
+        if (activeProfileRef.current === prof) {
+          skipNextSaveRef.current = true;
+          stateRef.current = merged;
+          saveState(merged, prof);
+          setState(merged);
+          setSyncStatus('cloud');
+          setLastSavedClock(formatClockNow());
+        }
+      }
+    }, 20000);
+    return () => window.clearInterval(interval);
+  }, []);
 
   // Sync dark mode class on <html>, persist to localStorage immediately, and auto-save to Cloud + Disk
   useEffect(() => {
@@ -403,7 +434,9 @@ export function App() {
 
   const handleResetAll = useCallback(() => {
     const fresh = createDefaultState(ALL_TOPICS);
-    fresh.lastUpdated = Date.now();
+    const now = Date.now();
+    fresh.lastUpdated = now;
+    fresh.explicitResetAt = now;
     setState(fresh);
   }, []);
 

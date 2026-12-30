@@ -182,6 +182,7 @@ export interface PsychotechCategoryStats {
 export interface AppState {
   version: number;
   lastUpdated?: number;
+  explicitResetAt?: number;
   darkMode: boolean;
   dailyGoalMinutes: number;
   topicStatus: Record<string, TopicStatus>;
