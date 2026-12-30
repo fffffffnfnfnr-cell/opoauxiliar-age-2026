@@ -87,8 +87,7 @@ export const StatsView: React.FC<StatsViewProps> = ({
           </h1>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             Perfil de <strong>{PROFILES[activeProfile].name}</strong> · Tiempo acumulado:{' '}
-            <strong>{Math.floor(totalMinutes / 60)} h {totalMinutes % 60} min</strong> · Auto-guardado en{' '}
-            <code>progreso_{activeProfile}.json</code>.
+            <strong>{Math.floor(totalMinutes / 60)} h {totalMinutes % 60} min</strong> · Sincronización automática en la nube (Firebase) y copia local.
           </p>
         </div>
 

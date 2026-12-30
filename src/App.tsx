@@ -5,8 +5,8 @@ import {
   BookOpen,
   Brain,
   Calendar,
+  Cloud,
   GraduationCap,
-  HardDrive,
   Layers,
   LayoutDashboard,
   Menu,
@@ -28,17 +28,18 @@ import {
 } from './types';
 import { ALL_TOPICS } from './data';
 import {
-  computeActivityScore,
   createDefaultState,
   flushProgressBeacon,
   getSavedActiveProfile,
   hasLocalStorageState,
+  loadProgressFromCloud,
   loadProgressFromDisk,
   loadState,
   mergeWithDefaults,
+  pickNewestState,
   PROFILE_LIST,
   PROFILES,
-  saveProgressToDisk,
+  saveProgressEverywhere,
   saveState,
   setSavedActiveProfile,
 } from './utils/storage';
@@ -81,7 +82,7 @@ export function App() {
   const stateRef = useRef<AppState>(state);
   const diskHydratedRef = useRef<boolean>(false);
   const skipNextSaveRef = useRef<boolean>(false);
-  const [diskStatus, setDiskStatus] = useState<'syncing' | 'saved' | 'local-only'>('syncing');
+  const [syncStatus, setSyncStatus] = useState<'syncing' | 'cloud' | 'disk' | 'local-only'>('syncing');
   const [lastSavedClock, setLastSavedClock] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<TabId>('dashboard');
@@ -92,13 +93,13 @@ export function App() {
   }>({});
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Bidirectional sync with disk file (progreso_hugo.json / progreso_alba.json) whenever activeProfile loads
+  // Bidirectional sync with Firebase Cloud + local disk (when on localhost) whenever activeProfile loads
   useEffect(() => {
     let cancelled = false;
     activeProfileRef.current = activeProfile;
     setSavedActiveProfile(activeProfile);
     diskHydratedRef.current = false;
-    setDiskStatus('syncing');
+    setSyncStatus('syncing');
 
     const hadLocal = hasLocalStorageState(activeProfile);
     const localState = loadState(ALL_TOPICS, activeProfile);
@@ -107,61 +108,61 @@ export function App() {
     setState(localState);
 
     (async () => {
-      const diskRes = await loadProgressFromDisk(ALL_TOPICS, activeProfile);
+      const [diskRes, cloudRes] = await Promise.all([
+        loadProgressFromDisk(ALL_TOPICS, activeProfile),
+        loadProgressFromCloud(ALL_TOPICS, activeProfile),
+      ]);
       if (cancelled) return;
 
-      if (!diskRes) {
+      const candidates: AppState[] = [];
+      if (hadLocal) candidates.push(localState);
+      if (diskRes?.exists && diskRes.state) candidates.push(diskRes.state);
+      if (cloudRes?.exists && cloudRes.state) candidates.push(cloudRes.state);
+
+      if (candidates.length === 0) {
+        // Brand-new profile everywhere: keep clean default without pushing empty state until first real action
         diskHydratedRef.current = true;
-        setDiskStatus('local-only');
-        return;
-      }
-
-      if (!diskRes.exists || !diskRes.state) {
-        const stamped: AppState = { ...localState, lastUpdated: Date.now() };
-        stateRef.current = stamped;
-        saveState(stamped, activeProfile);
-        const ok = await saveProgressToDisk(stamped, activeProfile);
-        if (!cancelled) {
-          diskHydratedRef.current = true;
-          setDiskStatus(ok ? 'saved' : 'local-only');
-          if (ok) setLastSavedClock(formatClockNow());
-        }
-        return;
-      }
-
-      const diskState = diskRes.state;
-      const localTs = localState.lastUpdated ?? 0;
-      const diskTs = diskState.lastUpdated ?? 0;
-
-      let useDisk = false;
-      if (!hadLocal) {
-        useDisk = true;
-      } else if (diskTs > localTs) {
-        useDisk = true;
-      } else if (localTs > diskTs) {
-        useDisk = false;
-      } else {
-        useDisk = computeActivityScore(diskState) > computeActivityScore(localState);
-      }
-
-      if (useDisk) {
-        skipNextSaveRef.current = true;
-        stateRef.current = diskState;
-        saveState(diskState, activeProfile);
-        setState(diskState);
-        diskHydratedRef.current = true;
-        setDiskStatus('saved');
+        setSyncStatus(cloudRes !== null ? 'cloud' : diskRes !== null ? 'disk' : 'local-only');
         setLastSavedClock(formatClockNow());
+        return;
+      }
+
+      const winner = pickNewestState(candidates);
+      const localChanged = winner !== localState;
+
+      if (localChanged) {
+        skipNextSaveRef.current = true;
+        stateRef.current = winner;
+        saveState(winner, activeProfile);
+        setState(winner);
       } else {
-        const stamped: AppState = { ...localState, lastUpdated: Date.now() };
+        stateRef.current = winner;
+        saveState(winner, activeProfile);
+      }
+
+      // Ensure disk & cloud both have the winner if either was missing or older
+      const needCloudPush =
+        cloudRes !== null &&
+        (!cloudRes.exists || (cloudRes.state?.lastUpdated ?? 0) < (winner.lastUpdated ?? 0));
+      const needDiskPush =
+        diskRes !== null &&
+        (!diskRes.exists || (diskRes.state?.lastUpdated ?? 0) < (winner.lastUpdated ?? 0));
+
+      let cloudOk = cloudRes !== null;
+      let diskOk = diskRes !== null;
+      if (needCloudPush || needDiskPush) {
+        const stamped: AppState = { ...winner, lastUpdated: winner.lastUpdated || Date.now() };
         stateRef.current = stamped;
         saveState(stamped, activeProfile);
-        const ok = await saveProgressToDisk(stamped, activeProfile);
-        if (!cancelled) {
-          diskHydratedRef.current = true;
-          setDiskStatus(ok ? 'saved' : 'local-only');
-          if (ok) setLastSavedClock(formatClockNow());
-        }
+        const res = await saveProgressEverywhere(stamped, activeProfile);
+        if (needCloudPush) cloudOk = res.cloud;
+        if (needDiskPush) diskOk = res.disk;
+      }
+
+      if (!cancelled) {
+        diskHydratedRef.current = true;
+        setSyncStatus(cloudOk ? 'cloud' : diskOk ? 'disk' : 'local-only');
+        setLastSavedClock(formatClockNow());
       }
     })();
 
@@ -170,7 +171,7 @@ export function App() {
     };
   }, [activeProfile]);
 
-  // Sync dark mode class on <html>, persist to localStorage immediately, and auto-save to disk
+  // Sync dark mode class on <html>, persist to localStorage immediately, and auto-save to Cloud + Disk
   useEffect(() => {
     document.documentElement.classList.toggle('dark', state.darkMode);
 
@@ -188,17 +189,17 @@ export function App() {
     if (!diskHydratedRef.current) return;
 
     const timer = window.setTimeout(async () => {
-      const ok = await saveProgressToDisk(stateRef.current, currentProfile);
-      if (ok && activeProfileRef.current === currentProfile) {
-        setDiskStatus('saved');
-        setLastSavedClock(formatClockNow());
+      const res = await saveProgressEverywhere(stateRef.current, currentProfile);
+      if (activeProfileRef.current === currentProfile) {
+        setSyncStatus(res.cloud ? 'cloud' : res.disk ? 'disk' : 'local-only');
+        if (res.cloud || res.disk) setLastSavedClock(formatClockNow());
       }
-    }, 350);
+    }, 450);
 
     return () => window.clearTimeout(timer);
   }, [state]);
 
-  // Flush latest progress to disk even if user closes tab right after a change
+  // Flush latest progress to Cloud + Disk even if user closes tab right after a change
   useEffect(() => {
     const handleUnload = () => {
       if (diskHydratedRef.current) {
@@ -220,7 +221,7 @@ export function App() {
       const outgoing = activeProfileRef.current;
       const stamped: AppState = { ...stateRef.current, lastUpdated: Date.now() };
       saveState(stamped, outgoing);
-      void saveProgressToDisk(stamped, outgoing);
+      void saveProgressEverywhere(stamped, outgoing);
     }
     setActiveProfile(nextProfile);
     setMobileMenuOpen(false);
@@ -530,19 +531,24 @@ export function App() {
           </div>
           <div className="mt-0.5">Temario Persevera 2026 · 28 temas</div>
           <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5 text-[10px] font-semibold dark:border-slate-700 dark:bg-slate-800/60">
-            <HardDrive
+            <Cloud
               className={`h-3.5 w-3.5 shrink-0 ${
-                diskStatus === 'saved'
+                syncStatus === 'cloud' || syncStatus === 'disk'
                   ? 'text-emerald-600 dark:text-emerald-400'
                   : 'text-amber-500'
               }`}
             />
-            {diskStatus === 'saved' ? (
+            {syncStatus === 'cloud' ? (
+              <span className="text-emerald-800 dark:text-emerald-300">
+                Nube en vivo · {activeProfileMeta.name}
+                {lastSavedClock ? ` (${lastSavedClock})` : ''}
+              </span>
+            ) : syncStatus === 'disk' ? (
               <span className="text-emerald-800 dark:text-emerald-300">
                 progreso_{activeProfile}.json{lastSavedClock ? ` (${lastSavedClock})` : ''}
               </span>
-            ) : diskStatus === 'syncing' ? (
-              <span className="text-slate-600 dark:text-slate-300">Sincronizando disco...</span>
+            ) : syncStatus === 'syncing' ? (
+              <span className="text-slate-600 dark:text-slate-300">Sincronizando nube...</span>
             ) : (
               <span className="text-slate-600 dark:text-slate-300">Guardado en navegador</span>
             )}

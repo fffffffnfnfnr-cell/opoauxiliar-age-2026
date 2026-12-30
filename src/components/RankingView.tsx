@@ -23,7 +23,7 @@ import {
   loadAllProfilesStates,
   mergeWithDefaults,
   PROFILES,
-  saveProgressToDisk,
+  saveProgressEverywhere,
   saveState,
 } from '../utils/storage';
 import { computeProfileMetrics, ProfileMetrics } from '../utils/motivation';
@@ -176,7 +176,7 @@ export const RankingView: React.FC<RankingViewProps> = ({
       return;
     }
     saveState(decoded.state, decoded.profileId);
-    void saveProgressToDisk(decoded.state, decoded.profileId);
+    void saveProgressEverywhere(decoded.state, decoded.profileId);
     setCodeInput('');
     setPasteOpen(false);
     setSyncMsg({
@@ -197,6 +197,8 @@ export const RankingView: React.FC<RankingViewProps> = ({
 
   useEffect(() => {
     fetchBoth();
+    const interval = window.setInterval(fetchBoth, 25000);
+    return () => window.clearInterval(interval);
   }, [activeProfile, activeState]);
 
   const metrics = useMemo(() => {
@@ -401,8 +403,9 @@ export const RankingView: React.FC<RankingViewProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <div className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1 text-xs font-bold backdrop-blur-xs">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
               <Swords className="h-3.5 w-3.5 text-amber-300" />
-              Duelo sano por la plaza AGE 2026
+              En vivo automático · Duelo por la plaza AGE 2026
             </div>
             <h1 className="mt-2 text-2xl font-extrabold tracking-tight sm:text-3xl">
               Ranking Hugo vs Alba

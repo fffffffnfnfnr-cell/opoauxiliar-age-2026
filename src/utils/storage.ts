@@ -4,6 +4,8 @@ import { addDaysISO, todayISO } from './sm2';
 
 export const STORAGE_KEY = 'opoauxiliar_age_2026_v1';
 export const ACTIVE_PROFILE_KEY = 'opoauxiliar_age_2026_active_profile';
+export const CLOUD_DB_BASE =
+  'https://opoauxiliar-hugo-alba-default-rtdb.europe-west1.firebasedatabase.app/salas/sala_hugo_alba_2026_age';
 
 export const PROFILES: Record<ProfileId, ProfileMeta> = {
   hugo: {
@@ -85,21 +87,30 @@ export function createDefaultState(topics: Topic[]): AppState {
 
 export function mergeWithDefaults(parsed: Partial<AppState>, topics: Topic[]): AppState {
   const defaults = createDefaultState(topics);
+  // Safe normalization (Firebase Realtime Database omits empty objects/arrays)
   return {
     ...defaults,
     ...parsed,
-    topicLastPage: {
-      ...defaults.topicLastPage,
-      ...(parsed.topicLastPage ?? {}),
-    },
-    topicTestResults: {
-      ...defaults.topicTestResults,
-      ...(parsed.topicTestResults ?? {}),
-    },
+    topicStatus: { ...(parsed.topicStatus ?? {}) },
+    topicNotes: { ...(parsed.topicNotes ?? {}) },
+    topicLastPage: { ...(parsed.topicLastPage ?? {}) },
+    topicTestResults: { ...(parsed.topicTestResults ?? {}) },
+    questionStats: { ...(parsed.questionStats ?? {}) },
+    flashcardSM2: { ...(parsed.flashcardSM2 ?? {}) },
+    studyMinutesByDate: { ...(parsed.studyMinutesByDate ?? {}) },
+    simulacroHistory: Array.isArray(parsed.simulacroHistory) ? parsed.simulacroHistory : [],
     planConfig: {
       ...defaults.planConfig,
       ...(parsed.planConfig ?? {}),
+      studyDays:
+        Array.isArray(parsed.planConfig?.studyDays) && parsed.planConfig.studyDays.length > 0
+          ? parsed.planConfig.studyDays
+          : defaults.planConfig.studyDays,
     },
+    planTasks:
+      Array.isArray(parsed.planTasks) && parsed.planTasks.length > 0
+        ? parsed.planTasks
+        : defaults.planTasks,
     psychotechStats: {
       ...getEmptyPsychotechStats(),
       ...(parsed.psychotechStats ?? {}),
@@ -166,10 +177,27 @@ export function computeActivityScore(state: AppState): number {
   );
 }
 
+export function pickNewestState(candidates: AppState[]): AppState {
+  return candidates.reduce((best, cur) => {
+    const bTs = best.lastUpdated ?? 0;
+    const cTs = cur.lastUpdated ?? 0;
+    if (cTs > bTs) return cur;
+    if (bTs > cTs) return best;
+    return computeActivityScore(cur) > computeActivityScore(best) ? cur : best;
+  });
+}
+
+function isLocalServerHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname;
+  return host === 'localhost' || host === '127.0.0.1';
+}
+
 export async function loadProgressFromDisk(
   topics: Topic[],
   profileId: ProfileId = 'hugo'
 ): Promise<{ exists: boolean; state: AppState | null } | null> {
+  if (!isLocalServerHost()) return null;
   try {
     const res = await fetch(`/api/progress?profile=${encodeURIComponent(profileId)}`, {
       cache: 'no-store',
@@ -185,48 +213,11 @@ export async function loadProgressFromDisk(
   }
 }
 
-export async function loadAllProfilesStates(
-  topics: Topic[]
-): Promise<Record<ProfileId, AppState>> {
-  const localHugo = loadState(topics, 'hugo');
-  const localAlba = loadState(topics, 'alba');
-
-  try {
-    const res = await fetch('/api/profiles/all', { cache: 'no-store' });
-    if (!res.ok) return { hugo: localHugo, alba: localAlba };
-    const data = (await res.json()) as {
-      hugo?: Partial<AppState> | null;
-      alba?: Partial<AppState> | null;
-    };
-
-    const pickBest = (
-      profileId: ProfileId,
-      local: AppState,
-      diskRaw: Partial<AppState> | null | undefined
-    ): AppState => {
-      if (!diskRaw || !diskRaw.planConfig) return local;
-      const disk = mergeWithDefaults(diskRaw, topics);
-      if (!hasLocalStorageState(profileId)) return disk;
-      const diskTs = disk.lastUpdated ?? 0;
-      const localTs = local.lastUpdated ?? 0;
-      if (diskTs > localTs) return disk;
-      if (localTs > diskTs) return local;
-      return computeActivityScore(disk) >= computeActivityScore(local) ? disk : local;
-    };
-
-    return {
-      hugo: pickBest('hugo', localHugo, data.hugo),
-      alba: pickBest('alba', localAlba, data.alba),
-    };
-  } catch {
-    return { hugo: localHugo, alba: localAlba };
-  }
-}
-
 export async function saveProgressToDisk(
   state: AppState,
   profileId: ProfileId = 'hugo'
 ): Promise<boolean> {
+  if (!isLocalServerHost()) return false;
   try {
     const res = await fetch(`/api/progress?profile=${encodeURIComponent(profileId)}`, {
       method: 'POST',
@@ -239,14 +230,110 @@ export async function saveProgressToDisk(
   }
 }
 
+export async function loadProgressFromCloud(
+  topics: Topic[],
+  profileId: ProfileId = 'hugo'
+): Promise<{ exists: boolean; state: AppState | null } | null> {
+  try {
+    const res = await fetch(`${CLOUD_DB_BASE}/${profileId}.json`, { cache: 'no-store' });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Partial<AppState> | null;
+    if (data && typeof data === 'object' && data.planConfig) {
+      return { exists: true, state: mergeWithDefaults(data, topics) };
+    }
+    return { exists: false, state: null };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveProgressToCloud(
+  state: AppState,
+  profileId: ProfileId = 'hugo'
+): Promise<boolean> {
+  try {
+    const res = await fetch(`${CLOUD_DB_BASE}/${profileId}.json`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(state),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function saveProgressEverywhere(
+  state: AppState,
+  profileId: ProfileId = 'hugo'
+): Promise<{ disk: boolean; cloud: boolean }> {
+  const [disk, cloud] = await Promise.all([
+    saveProgressToDisk(state, profileId),
+    saveProgressToCloud(state, profileId),
+  ]);
+  return { disk, cloud };
+}
+
+export async function loadAllProfilesStates(
+  topics: Topic[]
+): Promise<Record<ProfileId, AppState>> {
+  const localHugo = loadState(topics, 'hugo');
+  const localAlba = loadState(topics, 'alba');
+
+  const [diskData, cloudData] = await Promise.all([
+    isLocalServerHost()
+      ? fetch('/api/profiles/all', { cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      : Promise.resolve(null),
+    fetch(`${CLOUD_DB_BASE}.json`, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+  ]);
+
+  const resolveProfile = (profileId: ProfileId, local: AppState): AppState => {
+    const candidates: AppState[] = [];
+    if (hasLocalStorageState(profileId)) candidates.push(local);
+
+    const diskRaw = diskData?.[profileId] as Partial<AppState> | null | undefined;
+    if (diskRaw && typeof diskRaw === 'object' && diskRaw.planConfig) {
+      candidates.push(mergeWithDefaults(diskRaw, topics));
+    }
+
+    const cloudRaw = cloudData?.[profileId] as Partial<AppState> | null | undefined;
+    if (cloudRaw && typeof cloudRaw === 'object' && cloudRaw.planConfig) {
+      candidates.push(mergeWithDefaults(cloudRaw, topics));
+    }
+
+    if (candidates.length === 0) return local;
+    return pickNewestState(candidates);
+  };
+
+  return {
+    hugo: resolveProfile('hugo', localHugo),
+    alba: resolveProfile('alba', localAlba),
+  };
+}
+
 export function flushProgressBeacon(state: AppState, profileId: ProfileId = 'hugo'): void {
   try {
-    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    if (
+      isLocalServerHost() &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.sendBeacon === 'function'
+    ) {
       const blob = new Blob([JSON.stringify(state)], { type: 'application/json' });
       navigator.sendBeacon(`/api/progress?profile=${encodeURIComponent(profileId)}`, blob);
     }
+    // Also flush to Firebase Realtime Database using keepalive fetch
+    fetch(`${CLOUD_DB_BASE}/${profileId}.json`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(state),
+      keepalive: true,
+    }).catch(() => {});
   } catch {
-    // Ignore beacon errors on unload
+    // Ignore unload errors
   }
 }
 
